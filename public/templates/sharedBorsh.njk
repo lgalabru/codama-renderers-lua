@@ -1,0 +1,425 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+-- Borsh codecs (requires Lua 5.3+ for 64-bit integers and string.pack).
+--
+-- A codec is a table with two functions:
+--   codec.write(value, out)  -- appends binary string parts to the `out` list
+--   codec.read(data, pos)    -- returns the decoded value and the next position
+--
+-- All validation errors raised by this module are prefixed with
+-- 'codama.borsh:' so call sites can grep for them.
+--
+-- Integer caveats (Lua integers are signed 64-bit):
+--   * u64 values >= 2^63 cannot be written as plain Lua literals; use their
+--     wrapped negative two's-complement value (e.g. `0xffffffffffffffff` reads
+--     back as -1). `string.pack('<I8', v)` still produces the correct bytes,
+--     and `u64.read` returns the same wrapped representation.
+--   * u128/i128 values are represented as raw 16-byte little-endian binary
+--     strings; the codec passes the bytes through unchanged.
+local _pubkey = require('{{ prefix }}shared.pubkey')
+
+local M = {}
+
+local function scalar(fmt, label)
+    local size = string.packsize(fmt)
+    local codec = {}
+    function codec.write(value, out)
+        local ok, packed = pcall(string.pack, fmt, value)
+        if not ok then
+            error('codama.borsh: invalid ' .. label .. ' value: ' .. tostring(value), 2)
+        end
+        out[#out + 1] = packed
+    end
+    function codec.read(data, pos)
+        if #data < pos + size - 1 then
+            error('codama.borsh: not enough bytes to read ' .. label .. ' at position ' .. tostring(pos), 2)
+        end
+        return string.unpack(fmt, data, pos)
+    end
+    return codec
+end
+
+M.u8 = scalar('<I1', 'u8')
+M.u16 = scalar('<I2', 'u16')
+M.u32 = scalar('<I4', 'u32')
+M.u64 = scalar('<I8', 'u64')
+M.i8 = scalar('<i1', 'i8')
+M.i16 = scalar('<i2', 'i16')
+M.i32 = scalar('<i4', 'i32')
+M.i64 = scalar('<i8', 'i64')
+M.f32 = scalar('<f', 'f32')
+M.f64 = scalar('<d', 'f64')
+
+local function bytes_passthrough(size, label)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'string' or #value ~= size then
+            error('codama.borsh: ' .. label .. ' values must be ' .. size .. '-byte strings', 2)
+        end
+        out[#out + 1] = value
+    end
+    function codec.read(data, pos)
+        if #data < pos + size - 1 then
+            error('codama.borsh: not enough bytes to read ' .. label, 2)
+        end
+        return string.sub(data, pos, pos + size - 1), pos + size
+    end
+    return codec
+end
+
+-- u128/i128: raw 16-byte little-endian binary strings (passthrough).
+M.u128 = bytes_passthrough(16, 'u128')
+M.i128 = bytes_passthrough(16, 'i128')
+
+-- bool: a single byte, 0 or 1.
+M.bool = {}
+function M.bool.write(value, out)
+    out[#out + 1] = value and '\1' or '\0'
+end
+function M.bool.read(data, pos)
+    local byte = string.byte(data, pos)
+    if byte == nil then
+        error('codama.borsh: not enough bytes to read bool', 2)
+    end
+    return byte ~= 0, pos + 1
+end
+
+-- shortU16: the compact-u16 variable-length encoding used by Solana.
+M.shortu16 = {}
+function M.shortu16.write(value, out)
+    if math.type(value) ~= 'integer' or value < 0 or value > 0xffff then
+        error('codama.borsh: shortu16 value out of range: ' .. tostring(value), 2)
+    end
+    repeat
+        local byte = value & 0x7f
+        value = value >> 7
+        if value ~= 0 then byte = byte | 0x80 end
+        out[#out + 1] = string.char(byte)
+    until value == 0
+end
+function M.shortu16.read(data, pos)
+    local value, shift = 0, 0
+    while true do
+        local byte = string.byte(data, pos)
+        if byte == nil then
+            error('codama.borsh: not enough bytes to read shortu16', 2)
+        end
+        pos = pos + 1
+        value = value | ((byte & 0x7f) << shift)
+        if byte & 0x80 == 0 then break end
+        shift = shift + 7
+        if shift > 14 then
+            error('codama.borsh: invalid shortu16 encoding', 2)
+        end
+    end
+    if value > 0xffff then
+        error('codama.borsh: shortu16 value out of range: ' .. tostring(value), 2)
+    end
+    return value, pos
+end
+
+-- pubkey: a Pubkey value (32 bytes).
+M.pubkey = {}
+function M.pubkey.write(value, out)
+    local bytes = _pubkey.is_pubkey(value) and value.bytes or value
+    if type(bytes) ~= 'string' or #bytes ~= 32 then
+        error('codama.borsh: pubkey values must be Pubkey instances or 32-byte strings', 2)
+    end
+    out[#out + 1] = bytes
+end
+function M.pubkey.read(data, pos)
+    if #data < pos + 31 then
+        error('codama.borsh: not enough bytes to read pubkey', 2)
+    end
+    return _pubkey.new(string.sub(data, pos, pos + 31)), pos + 32
+end
+
+-- Strings.
+function M.string_prefixed(prefix)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'string' then
+            error('codama.borsh: expected a string, got ' .. type(value), 2)
+        end
+        prefix.write(#value, out)
+        out[#out + 1] = value
+    end
+    function codec.read(data, pos)
+        local len
+        len, pos = prefix.read(data, pos)
+        if #data < pos + len - 1 then
+            error('codama.borsh: not enough bytes to read string of length ' .. len, 2)
+        end
+        return string.sub(data, pos, pos + len - 1), pos + len
+    end
+    return codec
+end
+
+-- Default Borsh string: u32 length prefix.
+M.string = M.string_prefixed(M.u32)
+
+function M.string_fixed(size)
+    return bytes_passthrough(size, 'fixed string')
+end
+
+M.string_remainder = {}
+function M.string_remainder.write(value, out)
+    if type(value) ~= 'string' then
+        error('codama.borsh: expected a string, got ' .. type(value), 2)
+    end
+    out[#out + 1] = value
+end
+function M.string_remainder.read(data, pos)
+    return string.sub(data, pos), #data + 1
+end
+
+-- Bytes.
+function M.bytes_fixed(size)
+    return bytes_passthrough(size, 'fixed bytes')
+end
+
+function M.bytes_prefixed(prefix)
+    return M.string_prefixed(prefix)
+end
+
+M.bytes_remainder = M.string_remainder
+
+-- Option: nil is encoded as a 0 flag byte; any other value as 1 + value.
+function M.option(item)
+    local codec = {}
+    function codec.write(value, out)
+        if value == nil then
+            out[#out + 1] = '\0'
+        else
+            out[#out + 1] = '\1'
+            item.write(value, out)
+        end
+    end
+    function codec.read(data, pos)
+        local flag = string.byte(data, pos)
+        if flag == nil then
+            error('codama.borsh: not enough bytes to read option', 2)
+        end
+        if flag == 0 then
+            return nil, pos + 1
+        end
+        if flag ~= 1 then
+            error('codama.borsh: invalid option flag: ' .. flag, 2)
+        end
+        return item.read(data, pos + 1)
+    end
+    return codec
+end
+
+-- Arrays (Lua list tables).
+function M.array(item, size)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'table' or #value ~= size then
+            error('codama.borsh: expected a list of ' .. size .. ' items', 2)
+        end
+        for i = 1, size do
+            item.write(value[i], out)
+        end
+    end
+    function codec.read(data, pos)
+        local list = {}
+        for i = 1, size do
+            list[i], pos = item.read(data, pos)
+        end
+        return list, pos
+    end
+    return codec
+end
+
+function M.array_prefixed(item, prefix)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'table' then
+            error('codama.borsh: expected a list, got ' .. type(value), 2)
+        end
+        prefix.write(#value, out)
+        for i = 1, #value do
+            item.write(value[i], out)
+        end
+    end
+    function codec.read(data, pos)
+        local count
+        count, pos = prefix.read(data, pos)
+        local list = {}
+        for i = 1, count do
+            list[i], pos = item.read(data, pos)
+        end
+        return list, pos
+    end
+    return codec
+end
+
+function M.array_remainder(item)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'table' then
+            error('codama.borsh: expected a list, got ' .. type(value), 2)
+        end
+        for i = 1, #value do
+            item.write(value[i], out)
+        end
+    end
+    function codec.read(data, pos)
+        local list = {}
+        while pos <= #data do
+            list[#list + 1], pos = item.read(data, pos)
+        end
+        return list, pos
+    end
+    return codec
+end
+
+-- Map: a Lua table, encoded as a u32 count followed by key/value pairs.
+-- Keys are sorted when comparable to keep the encoding deterministic.
+function M.map(key, value)
+    local codec = {}
+    function codec.write(tbl, out)
+        if type(tbl) ~= 'table' then
+            error('codama.borsh: expected a table, got ' .. type(tbl), 2)
+        end
+        local keys = {}
+        local count = 0
+        for k in pairs(tbl) do
+            count = count + 1
+            keys[count] = k
+        end
+        pcall(table.sort, keys)
+        M.u32.write(count, out)
+        for i = 1, count do
+            key.write(keys[i], out)
+            value.write(tbl[keys[i]], out)
+        end
+    end
+    function codec.read(data, pos)
+        local count
+        count, pos = M.u32.read(data, pos)
+        local tbl = {}
+        for _ = 1, count do
+            local k, v
+            k, pos = key.read(data, pos)
+            v, pos = value.read(data, pos)
+            tbl[k] = v
+        end
+        return tbl, pos
+    end
+    return codec
+end
+
+-- Tuple: a Lua list with one entry per tuple item.
+function M.tuple(items)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'table' then
+            error('codama.borsh: expected a list, got ' .. type(value), 2)
+        end
+        for i = 1, #items do
+            items[i].write(value[i], out)
+        end
+    end
+    function codec.read(data, pos)
+        local list = {}
+        for i = 1, #items do
+            list[i], pos = items[i].read(data, pos)
+        end
+        return list, pos
+    end
+    return codec
+end
+
+-- Struct: fields is a list of { name, codec } pairs; values are tables
+-- keyed by field name. An optional constructor wraps decoded tables.
+function M.struct(fields, constructor)
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'table' then
+            error('codama.borsh: expected a table, got ' .. type(value), 2)
+        end
+        for i = 1, #fields do
+            local field = fields[i]
+            field[2].write(value[field[1]], out)
+        end
+    end
+    function codec.read(data, pos)
+        local value = {}
+        for i = 1, #fields do
+            local field = fields[i]
+            value[field[1]], pos = field[2].read(data, pos)
+        end
+        if constructor ~= nil then
+            value = constructor(value)
+        end
+        return value, pos
+    end
+    return codec
+end
+
+-- Data enum: variants is a list of { name = <string>, codec = <codec or nil> }
+-- entries in declaration order. Values are tagged tables of the shape
+-- { variant_index = <0-based>, variant_name = <string>, ...payload }.
+function M.enum(variants, discriminant)
+    discriminant = discriminant or M.u8
+    local by_name = {}
+    for i = 1, #variants do
+        by_name[variants[i].name] = i - 1
+    end
+    local codec = {}
+    function codec.write(value, out)
+        if type(value) ~= 'table' then
+            error('codama.borsh: expected a tagged enum table, got ' .. type(value), 2)
+        end
+        local index = value.variant_index
+        if index == nil and value.variant_name ~= nil then
+            index = by_name[value.variant_name]
+        end
+        if index == nil or variants[index + 1] == nil then
+            error('codama.borsh: unknown enum variant: ' .. tostring(value.variant_name or value.variant_index), 2)
+        end
+        discriminant.write(index, out)
+        local variant = variants[index + 1]
+        if variant.codec ~= nil then
+            variant.codec.write(value, out)
+        end
+    end
+    function codec.read(data, pos)
+        local index
+        index, pos = discriminant.read(data, pos)
+        local variant = variants[index + 1]
+        if variant == nil then
+            error('codama.borsh: unknown enum variant index: ' .. tostring(index), 2)
+        end
+        local value = {}
+        if variant.codec ~= nil then
+            value, pos = variant.codec.read(data, pos)
+        end
+        value.variant_index = index
+        value.variant_name = variant.name
+        return value, pos
+    end
+    return codec
+end
+
+-- Encodes a value with a codec, returning a binary string.
+function M.encode(codec, value)
+    local out = {}
+    codec.write(value, out)
+    return table.concat(out)
+end
+
+-- Decodes a value with a codec from a binary string.
+-- Returns the value and the next read position.
+function M.decode(codec, data, pos)
+    if type(data) ~= 'string' then
+        error('codama.borsh: decode expects a byte string, got ' .. type(data), 2)
+    end
+    return codec.read(data, pos or 1)
+end
+
+return M
+{% endblock %}

@@ -1,0 +1,88 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+{% if imports %}
+{{ imports }}
+
+{% endif %}
+{{ account.docs | luaDocComment }}-- Account: {{ account.name | pascalCase }}
+{% for field in fields %}
+--   {{ field.name }}: {{ field.docType }}{% if field.omittedValue %} (omitted: always encoded with its default value){% endif %}
+
+{% endfor %}
+local M = {}
+M.__index = M
+
+{% if discriminatorConstants %}
+{{ discriminatorConstants }}
+
+{% endif %}
+{% if account.size != null %}
+M.SIZE = {{ account.size }}
+
+{% endif %}
+-- Creates a new {{ account.name | pascalCase }} instance from a table of fields.
+function M.new(fields)
+    return setmetatable(fields or {}, M)
+end
+
+M.CODEC = {}
+
+function M.CODEC.write({% if hasInputFields %}v{% else %}_v{% endif %}, out)
+{% if hasDefaultFields %}
+    local fv
+{% endif %}
+{% for field in fields %}
+{% if field.omittedValue %}
+    {{ field.codec }}.write({{ field.omittedValue }}, out)
+{% elif field.defaultValue %}
+    fv = v['{{ field.name }}']
+    if fv == nil then fv = {{ field.defaultValue }} end
+    {{ field.codec }}.write(fv, out)
+{% else %}
+    {{ field.codec }}.write(v['{{ field.name }}'], out)
+{% endif %}
+{% endfor %}
+end
+
+function M.CODEC.read({% if hasFields %}data{% else %}_data{% endif %}, pos)
+    local v = {}
+{% for field in fields %}
+    v['{{ field.name }}'], pos = {{ field.codec }}.read(data, pos)
+{% endfor %}
+    return M.new(v), pos
+end
+
+-- Serializes the account data to a byte string (Borsh).
+function M.serialize(self)
+    local out = {}
+    M.CODEC.write(self, out)
+    return table.concat(out)
+end
+
+-- Deserializes the account data from a byte string (Borsh).
+-- Returns the account instance and the next read position.
+function M.deserialize(data, pos)
+    return M.CODEC.read(data, pos or 1)
+end
+
+{% if pda %}
+-- Finds the PDA for the {{ account.name | pascalCase }} account.
+-- Returns the address (Pubkey) and the bump (integer).
+function M.find_{{ account.name | snakeCase }}_address({% for seed in variableSeeds %}{{ seed.name }}{% if not loop.last %}, {% endif %}{% endfor %})
+    local seeds = {}
+{% for seed in seeds %}
+{% if seed.kind == 'programId' %}
+    seeds[#seeds + 1] = {{ programIdExpr }}.bytes
+{% elif seed.kind == 'constant' %}
+    seeds[#seeds + 1] = {{ seed.bytesExpr }}
+{% else %}
+    seeds[#seeds + 1] = _borsh.encode({{ seed.codec }}, {{ seed.name }})
+{% endif %}
+{% endfor %}
+    return _pda.find_program_address(seeds, {{ programIdExpr }})
+end
+
+{% endif %}
+return M
+{% endblock %}

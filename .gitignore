@@ -1,0 +1,7 @@
+node_modules/
+dist/
+e2e/*/generated/
+*.tsbuildinfo
+luacov.stats.out
+luacov.report.out
+coverage/

@@ -1,0 +1,131 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+{% if imports %}
+{{ imports }}
+
+{% endif %}
+{{ instruction.docs | luaDocComment }}-- Instruction: {{ instruction.name | pascalCase }}
+--
+-- Accounts:
+{% for account in accounts %}
+--   [{{ loop.index0 }}] {{ account.name }} ({% if account.isWritable %}WRITE{% else %}READ{% endif %}{% if account.isSigner %}, SIGNER{% endif %}{% if account.isOptional %}, OPTIONAL{% endif %})
+{% endfor %}
+{% if args | length > 0 %}
+-- Arguments:
+{% for arg in args %}
+{% if not arg.omittedValue %}
+--   {{ arg.name }}: {{ arg.docType }}{% if arg.defaultValue %} (optional, defaults to {{ arg.defaultValue }}){% endif %}
+
+{% endif %}
+{% endfor %}
+{% endif %}
+local M = {}
+
+{% if discriminatorConstants %}
+{{ discriminatorConstants }}
+
+{% endif %}
+-- Serializes the instruction arguments (including any omitted
+-- constant arguments such as the discriminator) to a byte string.
+function M.serialize_args({% if hasInputArgs %}args{% else %}_args{% endif %})
+{% if hasInputArgs %}
+    args = args or {}
+{% endif %}
+    local out = {}
+{% if hasDefaultArgs %}
+    local fv
+{% endif %}
+{% for arg in args %}
+{% if arg.omittedValue %}
+    {{ arg.codec }}.write({{ arg.omittedValue }}, out)
+{% elif arg.defaultValue %}
+    fv = args['{{ arg.name }}']
+    if fv == nil then fv = {{ arg.defaultValue }} end
+    {{ arg.codec }}.write(fv, out)
+{% else %}
+    if args['{{ arg.name }}'] == nil then
+        error("{{ programName }}: missing argument '{{ arg.name }}' for instruction {{ instruction.name | snakeCase }}", 2)
+    end
+    {{ arg.codec }}.write(args['{{ arg.name }}'], out)
+{% endif %}
+{% endfor %}
+    return table.concat(out)
+end
+
+-- Deserializes the instruction arguments from a byte string.
+-- Returns a table of arguments and the next read position.
+function M.deserialize_args({% if hasArgs %}data{% else %}_data{% endif %}, pos)
+    pos = pos or 1
+    local args = {}
+{% if hasOmitted %}
+    local _
+{% endif %}
+{% for arg in args %}
+{% if arg.omittedValue %}
+    _, pos = {{ arg.codec }}.read(data, pos)
+{% else %}
+    args['{{ arg.name }}'], pos = {{ arg.codec }}.read(data, pos)
+{% endif %}
+{% endfor %}
+    return args, pos
+end
+
+-- Builds the {{ instruction.name | pascalCase }} instruction.
+--
+-- `accounts` is a table mapping account names to Pubkey values:
+{% for account in accounts %}
+--   {{ account.name }}{% if account.isOptional %} (optional){% endif %}
+
+{% endfor %}
+-- `args` is a table mapping argument names to values:
+{% for arg in args %}
+{% if not arg.omittedValue %}
+--   {{ arg.name }}: {{ arg.docType }}{% if arg.defaultValue %} (optional){% endif %}
+
+{% endif %}
+{% endfor %}
+--
+-- Returns { program_id = Pubkey, accounts = { { pubkey, is_signer, is_writable }, ... }, data = string }.
+function M.build({% if hasAccounts %}accounts{% else %}_accounts{% endif %}, args)
+{% if hasAccounts %}
+    accounts = accounts or {}
+{% endif %}
+    local metas = {}
+{% for account in accounts %}
+{% if account.isOptional %}
+    if accounts['{{ account.name }}'] ~= nil then
+        metas[#metas + 1] = {
+            pubkey = accounts['{{ account.name }}'],
+            is_signer = {{ 'true' if account.isSigner else 'false' }},
+            is_writable = {{ 'true' if account.isWritable else 'false' }},
+        }
+{% if omittedStrategy == 'programId' %}
+    else
+        metas[#metas + 1] = {
+            pubkey = {{ programIdExpr }},
+            is_signer = false,
+            is_writable = false,
+        }
+{% endif %}
+    end
+{% else %}
+    if accounts['{{ account.name }}'] == nil then
+        error("{{ programName }}: missing account '{{ account.name }}' for instruction {{ instruction.name | snakeCase }}", 2)
+    end
+    metas[#metas + 1] = {
+        pubkey = accounts['{{ account.name }}'],
+        is_signer = {{ 'true' if account.isSigner else 'false' }},
+        is_writable = {{ 'true' if account.isWritable else 'false' }},
+    }
+{% endif %}
+{% endfor %}
+    return {
+        program_id = {{ programIdExpr }},
+        accounts = metas,
+        data = M.serialize_args(args),
+    }
+end
+
+return M
+{% endblock %}

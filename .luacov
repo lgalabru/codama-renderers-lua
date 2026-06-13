@@ -1,0 +1,10 @@
+-- LuaCov configuration for the generated-Lua coverage gate (see e2e/test.sh).
+-- Only the generated client code is measured; the smoke tests, the
+-- conformance runner and the vendored JSON decoder are excluded.
+return {
+    statsfile = 'luacov.stats.out',
+    reportfile = 'luacov.report.out',
+    include = {
+        'generated/',
+    },
+}
