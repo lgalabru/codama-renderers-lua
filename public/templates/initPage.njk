@@ -1,0 +1,40 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+local M = {}
+
+M.shared = {
+    borsh = require('{{ prefix }}shared.borsh'),
+    pubkey = require('{{ prefix }}shared.pubkey'),
+    pda = require('{{ prefix }}shared.pda'),
+    sha256 = require('{{ prefix }}shared.sha256'),
+    bigint = require('{{ prefix }}shared.bigint'),
+}
+
+{% if programs | length > 0 %}
+M.programs = require('{{ prefix }}programs')
+{% endif %}
+{% if hasErrors %}
+M.errors = require('{{ prefix }}errors')
+{% endif %}
+
+M.accounts = {
+{% for account in accounts %}
+    ['{{ account }}'] = require('{{ prefix }}accounts.{{ account }}'),
+{% endfor %}
+}
+
+M.instructions = {
+{% for instruction in instructions %}
+    ['{{ instruction }}'] = require('{{ prefix }}instructions.{{ instruction }}'),
+{% endfor %}
+}
+
+M.types = {
+{% for type in definedTypes %}
+    ['{{ type }}'] = require('{{ prefix }}types.{{ type }}'),
+{% endfor %}
+}
+
+return M
+{% endblock %}

@@ -1,0 +1,24 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+-- Errors of the {{ program.name | pascalCase }} program.
+local M = {}
+
+{% for error in errors %}
+M.{{ error.constName }} = {{ error.code }}
+{% endfor %}
+
+-- Error code -> error message.
+M.MESSAGES = {
+{% for error in errors %}
+    [{{ error.code }}] = {{ error.message }},
+{% endfor %}
+}
+
+-- Returns the error message for a given error code, or nil if unknown.
+function M.get_message(code)
+    return M.MESSAGES[code]
+end
+
+return M
+{% endblock %}

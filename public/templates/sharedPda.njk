@@ -1,0 +1,112 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+-- Program Derived Address (PDA) derivation.
+-- All errors raised by this module are prefixed with 'codama.pda:'.
+local _sha256 = require('{{ prefix }}shared.sha256')
+local _bigint = require('{{ prefix }}shared.bigint')
+local _pubkey = require('{{ prefix }}shared.pubkey')
+
+local M = {}
+
+local PDA_MARKER = 'ProgramDerivedAddress'
+local MAX_SEEDS = 16
+local MAX_SEED_LENGTH = 32
+
+-- ed25519 field constants.
+local ONE = _bigint.new(1)
+local P_MINUS_2 = _bigint.sub(_bigint.P, _bigint.new(2))
+local LEGENDRE_EXP = _bigint.shr1(_bigint.sub(_bigint.P, ONE)) -- (p - 1) / 2
+-- d = -121665 / 121666 mod p
+local D = _bigint.mul_mod(
+    _bigint.sub(_bigint.P, _bigint.new(121665)),
+    _bigint.pow_mod(_bigint.new(121666), P_MINUS_2)
+)
+
+-- Returns true when the 32-byte candidate is a valid ed25519 point
+-- encoding (i.e. it lies on the curve), following RFC 8032 section 5.1.3.
+function M.is_on_curve(bytes32)
+    if type(bytes32) ~= 'string' or #bytes32 ~= 32 then
+        error('codama.pda: is_on_curve expects a 32-byte string', 2)
+    end
+    local last = string.byte(bytes32, 32)
+    local sign = last >> 7
+    local y_bytes = string.sub(bytes32, 1, 31) .. string.char(last & 0x7f)
+    local y = _bigint.from_bytes_le(y_bytes)
+    if _bigint.cmp(y, _bigint.P) >= 0 then
+        return false -- invalid encoding: y is not a canonical field element
+    end
+    local y2 = _bigint.mul_mod(y, y)
+    local u = _bigint.sub_mod(y2, ONE) -- y^2 - 1
+    -- v = d*y^2 + 1 is never zero: -1/d is a quadratic non-residue mod p,
+    -- so no field element y satisfies d*y^2 + 1 = 0.
+    local v = _bigint.add_mod(_bigint.mul_mod(D, y2), ONE)
+    local x2 = _bigint.mul_mod(u, _bigint.pow_mod(v, P_MINUS_2)) -- (y^2 - 1) / (d*y^2 + 1)
+    if _bigint.is_zero(x2) then
+        -- x = 0: on curve only when the sign bit is 0 (RFC 8032 decoding rule).
+        return sign == 0
+    end
+    -- On curve iff x^2 is a quadratic residue mod p.
+    local ls = _bigint.pow_mod(x2, LEGENDRE_EXP)
+    return _bigint.eq(ls, ONE)
+end
+
+local function seed_bytes(seed)
+    local s = seed
+    if _pubkey.is_pubkey(seed) then s = seed.bytes end
+    if type(s) ~= 'string' then
+        error('codama.pda: seeds must be byte strings or Pubkey values', 3)
+    end
+    if #s > MAX_SEED_LENGTH then
+        error('codama.pda: seed is longer than ' .. MAX_SEED_LENGTH .. ' bytes', 3)
+    end
+    return s
+end
+
+local function program_id_bytes(program_id)
+    if _pubkey.is_pubkey(program_id) then return program_id.bytes end
+    if type(program_id) ~= 'string' or #program_id ~= 32 then
+        error('codama.pda: program_id must be a Pubkey or a 32-byte string', 3)
+    end
+    return program_id
+end
+
+-- Derives the program address for the given seeds.
+-- Returns a Pubkey, or nil plus an error message when the resulting
+-- address falls on the ed25519 curve.
+function M.create_program_address(seeds, program_id)
+    if #seeds > MAX_SEEDS then
+        error('codama.pda: too many seeds: maximum is ' .. MAX_SEEDS, 2)
+    end
+    local parts = {}
+    for i = 1, #seeds do
+        parts[#parts + 1] = seed_bytes(seeds[i])
+    end
+    parts[#parts + 1] = program_id_bytes(program_id)
+    parts[#parts + 1] = PDA_MARKER
+    local hash = _sha256.digest(table.concat(parts))
+    if M.is_on_curve(hash) then
+        return nil, 'invalid seeds: the derived address falls on the ed25519 curve'
+    end
+    return _pubkey.new(hash)
+end
+
+-- Finds the first off-curve program address by trying bump seeds 255 down to 0.
+-- Returns the Pubkey and the bump.
+function M.find_program_address(seeds, program_id)
+    for bump = 255, 0, -1 do
+        local trial = {}
+        for i = 1, #seeds do
+            trial[i] = seeds[i]
+        end
+        trial[#trial + 1] = string.char(bump)
+        local address = M.create_program_address(trial, program_id)
+        if address ~= nil then
+            return address, bump
+        end
+    end
+    error('codama.pda: unable to find a viable program derived address bump', 2)
+end
+
+return M
+{% endblock %}

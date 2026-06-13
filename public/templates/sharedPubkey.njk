@@ -1,0 +1,121 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+-- Solana public keys: 32-byte values with base58 encoding/decoding.
+-- All errors raised by this module are prefixed with 'codama.pubkey:'.
+local M = {}
+
+M.LENGTH = 32
+
+local ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+local CHAR_TO_VALUE = {}
+for i = 1, #ALPHABET do
+    CHAR_TO_VALUE[string.byte(ALPHABET, i)] = i - 1
+end
+
+local Pubkey = {}
+Pubkey.__index = Pubkey
+
+function Pubkey.__eq(a, b)
+    return a.bytes == b.bytes
+end
+
+function Pubkey.__tostring(self)
+    return M.to_base58(self)
+end
+
+function Pubkey:to_base58()
+    return M.base58_encode(self.bytes)
+end
+
+-- Creates a Pubkey from a 32-byte binary string.
+function M.new(bytes)
+    if type(bytes) ~= 'string' or #bytes ~= M.LENGTH then
+        error('codama.pubkey: new expects a 32-byte string', 2)
+    end
+    return setmetatable({ bytes = bytes }, Pubkey)
+end
+
+-- Returns true when the value is a Pubkey instance.
+function M.is_pubkey(value)
+    return type(value) == 'table' and getmetatable(value) == Pubkey
+end
+
+-- Encodes a byte string to base58.
+function M.base58_encode(data)
+    local zeros = 0
+    while zeros < #data and string.byte(data, zeros + 1) == 0 do
+        zeros = zeros + 1
+    end
+    local digits = {} -- base58 digits, least significant first
+    for i = zeros + 1, #data do
+        local carry = string.byte(data, i)
+        for j = 1, #digits do
+            carry = carry + digits[j] * 256
+            digits[j] = carry % 58
+            carry = carry // 58
+        end
+        while carry > 0 do
+            digits[#digits + 1] = carry % 58
+            carry = carry // 58
+        end
+    end
+    local parts = {}
+    for _ = 1, zeros do
+        parts[#parts + 1] = '1'
+    end
+    for i = #digits, 1, -1 do
+        parts[#parts + 1] = string.sub(ALPHABET, digits[i] + 1, digits[i] + 1)
+    end
+    return table.concat(parts)
+end
+
+-- Decodes a base58 string to a byte string.
+function M.base58_decode(str)
+    local zeros = 0
+    while zeros < #str and string.byte(str, zeros + 1) == string.byte('1') do
+        zeros = zeros + 1
+    end
+    local bytes = {} -- little-endian byte values
+    for i = zeros + 1, #str do
+        local carry = CHAR_TO_VALUE[string.byte(str, i)]
+        if carry == nil then
+            error('codama.pubkey: invalid base58 character: ' .. string.sub(str, i, i), 2)
+        end
+        for j = 1, #bytes do
+            carry = carry + bytes[j] * 58
+            bytes[j] = carry % 256
+            carry = carry // 256
+        end
+        while carry > 0 do
+            bytes[#bytes + 1] = carry % 256
+            carry = carry // 256
+        end
+    end
+    local parts = {}
+    for _ = 1, zeros do
+        parts[#parts + 1] = '\0'
+    end
+    for i = #bytes, 1, -1 do
+        parts[#parts + 1] = string.char(bytes[i])
+    end
+    return table.concat(parts)
+end
+
+-- Creates a Pubkey from a base58 string.
+function M.from_base58(str)
+    local bytes = M.base58_decode(str)
+    if #bytes ~= M.LENGTH then
+        error('codama.pubkey: invalid public key: expected 32 bytes, got ' .. #bytes, 2)
+    end
+    return M.new(bytes)
+end
+
+-- Returns the base58 representation of a Pubkey (or raw 32-byte string).
+function M.to_base58(value)
+    local bytes = M.is_pubkey(value) and value.bytes or value
+    return M.base58_encode(bytes)
+end
+
+return M
+{% endblock %}

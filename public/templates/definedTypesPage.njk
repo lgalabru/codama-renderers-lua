@@ -1,0 +1,123 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+{% if imports %}
+{{ imports }}
+
+{% endif %}
+{{ definedType.docs | luaDocComment }}-- Type: {{ definedType.name | pascalCase }}
+local M = {}
+{% if kind == 'struct' %}
+M.__index = M
+
+-- Fields:
+{% for field in fields %}
+--   {{ field.name }}: {{ field.docType }}{% if field.omittedValue %} (omitted: always encoded with its default value){% endif %}
+
+{% endfor %}
+-- Creates a new {{ definedType.name | pascalCase }} instance from a table of fields.
+function M.new(fields)
+    return setmetatable(fields or {}, M)
+end
+
+M.CODEC = {}
+
+function M.CODEC.write({% if hasInputFields %}v{% else %}_v{% endif %}, out)
+{% if hasDefaultFields %}
+    local fv
+{% endif %}
+{% for field in fields %}
+{% if field.omittedValue %}
+    {{ field.codec }}.write({{ field.omittedValue }}, out)
+{% elif field.defaultValue %}
+    fv = v['{{ field.name }}']
+    if fv == nil then fv = {{ field.defaultValue }} end
+    {{ field.codec }}.write(fv, out)
+{% else %}
+    {{ field.codec }}.write(v['{{ field.name }}'], out)
+{% endif %}
+{% endfor %}
+end
+
+function M.CODEC.read({% if hasFields %}data{% else %}_data{% endif %}, pos)
+    local v = {}
+{% for field in fields %}
+    v['{{ field.name }}'], pos = {{ field.codec }}.read(data, pos)
+{% endfor %}
+    return M.new(v), pos
+end
+
+-- Serializes a {{ definedType.name | pascalCase }} to a byte string (Borsh).
+function M.serialize(self)
+    local out = {}
+    M.CODEC.write(self, out)
+    return table.concat(out)
+end
+{% elif kind == 'scalarEnum' %}
+
+-- Scalar enum: name -> integer constants.
+{% for variant in variants %}
+M.{{ variant.constName }} = {{ variant.index }}
+{% endfor %}
+
+M.CODEC = {{ codec }}
+
+-- Serializes a {{ definedType.name | pascalCase }} value (integer) to a byte string (Borsh).
+function M.serialize(value)
+    local out = {}
+    M.CODEC.write(value, out)
+    return table.concat(out)
+end
+{% elif kind == 'dataEnum' %}
+
+-- Data enum: values are tagged tables of the shape
+-- { variant_index = <0-based integer>, variant_name = <string>, ...fields }.
+-- Struct variant fields live on the table itself; tuple variant items are
+-- at positions [1], [2], etc.
+{% for variant in variants %}
+-- Builds a tagged {{ variant.pascalName }} value (the input table is copied, not mutated).
+function M.{{ variant.pascalName }}(fields)
+    local value = {}
+    if fields ~= nil then
+        for k, v in pairs(fields) do
+            value[k] = v
+        end
+    end
+    value.variant_index = {{ variant.index }}
+    value.variant_name = '{{ variant.pascalName }}'
+    return value
+end
+{% if variant.isEmpty and variant.constName != variant.pascalName %}
+M.{{ variant.constName }} = M.{{ variant.pascalName }}()
+{% endif %}
+{% endfor %}
+
+M.CODEC = {{ codec }}
+
+-- Serializes a {{ definedType.name | pascalCase }} variant to a byte string (Borsh).
+function M.serialize(value)
+    local out = {}
+    M.CODEC.write(value, out)
+    return table.concat(out)
+end
+{% else %}
+
+-- Type alias for: {{ codec }}
+M.CODEC = {{ codec }}
+
+-- Serializes a {{ definedType.name | pascalCase }} value to a byte string (Borsh).
+function M.serialize(value)
+    local out = {}
+    M.CODEC.write(value, out)
+    return table.concat(out)
+end
+{% endif %}
+
+-- Deserializes a {{ definedType.name | pascalCase }} from a byte string (Borsh).
+-- Returns the value and the next read position.
+function M.deserialize(data, pos)
+    return M.CODEC.read(data, pos or 1)
+end
+
+return M
+{% endblock %}

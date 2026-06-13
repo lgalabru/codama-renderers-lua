@@ -1,0 +1,226 @@
+{% extends "layout.njk" %}
+{% block main %}
+
+-- Minimal 256-bit big-integer arithmetic for the ed25519 field
+-- p = 2^255 - 19 (requires Lua 5.3+ for 64-bit integers).
+--
+-- Numbers are arrays of 24-bit limbs, least significant limb first.
+-- 24-bit limbs keep schoolbook multiplication products comfortably
+-- inside signed 64-bit integers (24 + 24 + log2(11) < 53 bits).
+--
+-- All errors raised by this module are prefixed with 'codama.bigint:'.
+local M = {}
+
+local LIMB_BITS = 24
+local LIMB_MASK = 0xffffff
+local NLIMBS = 11 -- 264 bits >= 256 bits
+
+-- Creates a big integer from a small non-negative Lua integer.
+function M.new(n)
+    if math.type(n) ~= 'integer' or n < 0 then
+        error('codama.bigint: new expects a non-negative integer', 2)
+    end
+    local r = {}
+    for i = 1, NLIMBS do
+        r[i] = n & LIMB_MASK
+        n = n >> LIMB_BITS
+    end
+    return r
+end
+
+-- Creates a big integer from a 32-byte little-endian binary string.
+function M.from_bytes_le(s)
+    if type(s) ~= 'string' or #s ~= 32 then
+        error('codama.bigint: from_bytes_le expects a 32-byte string', 2)
+    end
+    local r = {}
+    for i = 1, 10 do
+        r[i] = string.unpack('<I3', s, (i - 1) * 3 + 1)
+    end
+    r[11] = string.unpack('<I2', s, 31)
+    return r
+end
+
+-- Compares two big integers: -1, 0, or 1.
+function M.cmp(a, b)
+    for i = NLIMBS, 1, -1 do
+        local ai, bi = a[i] or 0, b[i] or 0
+        if ai < bi then return -1 end
+        if ai > bi then return 1 end
+    end
+    return 0
+end
+
+function M.eq(a, b)
+    return M.cmp(a, b) == 0
+end
+
+function M.is_zero(a)
+    for i = 1, #a do
+        if a[i] ~= 0 then return false end
+    end
+    return true
+end
+
+-- Raw addition (variable length result).
+local function add_raw(a, b)
+    local r = {}
+    local n = #a
+    if #b > n then n = #b end
+    local carry = 0
+    for i = 1, n do
+        local t = (a[i] or 0) + (b[i] or 0) + carry
+        r[i] = t & LIMB_MASK
+        carry = t >> LIMB_BITS
+    end
+    if carry > 0 then r[n + 1] = carry end
+    return r
+end
+
+-- Raw subtraction, assumes a >= b (variable length result).
+function M.sub(a, b)
+    local r = {}
+    local borrow = 0
+    for i = 1, #a do
+        local t = (a[i] or 0) - (b[i] or 0) - borrow
+        if t < 0 then
+            t = t + (1 << LIMB_BITS)
+            borrow = 1
+        else
+            borrow = 0
+        end
+        r[i] = t
+    end
+    assert(borrow == 0, 'codama.bigint: sub underflow')
+    return r
+end
+
+-- Shifts a big integer right by one bit (variable length result).
+function M.shr1(a)
+    local r = {}
+    for i = 1, #a do
+        local lo = (a[i] or 0) >> 1
+        local hi = ((a[i + 1] or 0) & 1) << (LIMB_BITS - 1)
+        r[i] = lo | hi
+    end
+    return r
+end
+
+-- Raw schoolbook multiplication (variable length result).
+local function mul_raw(a, b)
+    local r = {}
+    for i = 1, #a + #b do r[i] = 0 end
+    for i = 1, #a do
+        local ai = a[i]
+        if ai ~= 0 then
+            local carry = 0
+            for j = 1, #b do
+                local t = r[i + j - 1] + ai * b[j] + carry
+                r[i + j - 1] = t & LIMB_MASK
+                carry = t >> LIMB_BITS
+            end
+            local k = i + #b
+            while carry > 0 do
+                local t = r[k] + carry
+                r[k] = t & LIMB_MASK
+                carry = t >> LIMB_BITS
+                k = k + 1
+            end
+        end
+    end
+    return r
+end
+
+-- The ed25519 field prime p = 2^255 - 19.
+local P = M.new(0)
+for i = 1, 10 do P[i] = LIMB_MASK end
+P[1] = LIMB_MASK - 18 -- 0xffffed
+P[11] = 0x7fff -- top 15 bits of the 255-bit prime
+M.P = P
+
+local NINETEEN = { 19 }
+
+-- Returns a >> 255 (variable length result). `a` must have at least 11 limbs.
+local function shr255(a)
+    local r = {}
+    local n = #a
+    for i = 1, n - 10 do
+        local lo = (a[i + 10] or 0) >> 15
+        local hi = ((a[i + 11] or 0) & 0x7fff) << 9
+        r[i] = lo | hi
+    end
+    if #r == 0 then r[1] = 0 end
+    return r
+end
+
+-- Returns a mod 2^255 (11-limb result).
+local function low255(a)
+    local r = {}
+    for i = 1, 10 do r[i] = a[i] or 0 end
+    r[11] = (a[11] or 0) & 0x7fff
+    return r
+end
+
+-- Returns true when all bits >= 255 are zero.
+local function fits255(a)
+    if (a[11] or 0) > 0x7fff then return false end
+    for i = 12, #a do
+        if a[i] ~= 0 then return false end
+    end
+    return true
+end
+
+-- Reduces an arbitrary-size big integer modulo p, returning 11 limbs.
+function M.mod_p(a)
+    -- Fold the high part using 2^255 = 19 (mod p).
+    while not fits255(a) do
+        local hi = shr255(a)
+        local lo = low255(a)
+        a = add_raw(lo, mul_raw(hi, NINETEEN))
+    end
+    local r = {}
+    for i = 1, NLIMBS do r[i] = a[i] or 0 end
+    while M.cmp(r, P) >= 0 do
+        r = M.sub(r, P)
+    end
+    return r
+end
+
+-- Modular field operations (mod p).
+function M.add_mod(a, b)
+    return M.mod_p(add_raw(a, b))
+end
+
+function M.sub_mod(a, b)
+    return M.mod_p(M.sub(add_raw(P, M.mod_p(a)), M.mod_p(b)))
+end
+
+function M.mul_mod(a, b)
+    return M.mod_p(mul_raw(a, b))
+end
+
+-- Modular exponentiation: base^exp mod p. `exp` is a big integer.
+function M.pow_mod(base, exp)
+    local result = M.new(1)
+    base = M.mod_p(base)
+    -- Find the most significant set bit.
+    local top = -1
+    for i = #exp * LIMB_BITS - 1, 0, -1 do
+        local limb = (i // LIMB_BITS) + 1
+        if ((exp[limb] >> (i % LIMB_BITS)) & 1) == 1 then
+            top = i
+            break
+        end
+    end
+    for i = top, 0, -1 do
+        result = M.mul_mod(result, result)
+        local limb = (i // LIMB_BITS) + 1
+        if ((exp[limb] >> (i % LIMB_BITS)) & 1) == 1 then
+            result = M.mul_mod(result, base)
+        end
+    end
+    return result
+end
+
+return M
+{% endblock %}

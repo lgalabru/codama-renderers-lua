@@ -1,0 +1,196 @@
+{
+    "kind": "rootNode",
+    "standard": "codama",
+    "version": "1.0.0",
+    "program": {
+        "kind": "programNode",
+        "name": "kitchenSink",
+        "publicKey": "Dummy11111111111111111111111111111111111111",
+        "version": "1.0.0",
+        "origin": "shank",
+        "docs": [],
+        "pdas": [
+            {
+                "kind": "pdaNode",
+                "name": "counter",
+                "docs": [],
+                "seeds": [
+                    {
+                        "kind": "constantPdaSeedNode",
+                        "type": { "kind": "bytesTypeNode" },
+                        "value": { "kind": "bytesValueNode", "data": "636f756e746572", "encoding": "base16" }
+                    },
+                    {
+                        "kind": "variablePdaSeedNode",
+                        "name": "authority",
+                        "docs": [],
+                        "type": { "kind": "publicKeyTypeNode" }
+                    }
+                ]
+            }
+        ],
+        "accounts": [
+            {
+                "kind": "accountNode",
+                "name": "counter",
+                "docs": ["A PDA-derived counter account."],
+                "pda": { "kind": "pdaLinkNode", "name": "counter" },
+                "data": {
+                    "kind": "structTypeNode",
+                    "fields": [
+                        {
+                            "kind": "structFieldTypeNode",
+                            "name": "discriminator",
+                            "docs": [],
+                            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+                            "defaultValue": { "kind": "numberValueNode", "number": 9 },
+                            "defaultValueStrategy": "omitted"
+                        },
+                        {
+                            "kind": "structFieldTypeNode",
+                            "name": "authority",
+                            "docs": [],
+                            "type": { "kind": "publicKeyTypeNode" }
+                        },
+                        {
+                            "kind": "structFieldTypeNode",
+                            "name": "count",
+                            "docs": [],
+                            "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+                        },
+                        {
+                            "kind": "structFieldTypeNode",
+                            "name": "label",
+                            "docs": [],
+                            "type": {
+                                "kind": "sizePrefixTypeNode",
+                                "prefix": { "kind": "numberTypeNode", "format": "u32", "endian": "le" },
+                                "type": { "kind": "stringTypeNode", "encoding": "utf8" }
+                            }
+                        },
+                        {
+                            "kind": "structFieldTypeNode",
+                            "name": "tag",
+                            "docs": [],
+                            "type": {
+                                "kind": "optionTypeNode",
+                                "item": { "kind": "numberTypeNode", "format": "u32", "endian": "le" },
+                                "prefix": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+                            }
+                        }
+                    ]
+                },
+                "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "discriminator", "offset": 0 }]
+            }
+        ],
+        "instructions": [
+            {
+                "kind": "instructionNode",
+                "name": "doThing",
+                "docs": ["Exercises data enums, optional args and 'either' signers."],
+                "optionalAccountStrategy": "programId",
+                "accounts": [
+                    {
+                        "kind": "instructionAccountNode",
+                        "name": "counter",
+                        "isWritable": true,
+                        "isSigner": false,
+                        "isOptional": false,
+                        "docs": []
+                    },
+                    {
+                        "kind": "instructionAccountNode",
+                        "name": "payer",
+                        "isWritable": true,
+                        "isSigner": "either",
+                        "isOptional": false,
+                        "docs": []
+                    }
+                ],
+                "arguments": [
+                    {
+                        "kind": "instructionArgumentNode",
+                        "name": "discriminator",
+                        "docs": [],
+                        "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+                        "defaultValue": { "kind": "numberValueNode", "number": 1 },
+                        "defaultValueStrategy": "omitted"
+                    },
+                    {
+                        "kind": "instructionArgumentNode",
+                        "name": "command",
+                        "docs": [],
+                        "type": { "kind": "definedTypeLinkNode", "name": "command" }
+                    },
+                    {
+                        "kind": "instructionArgumentNode",
+                        "name": "speed",
+                        "docs": [],
+                        "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" },
+                        "defaultValue": { "kind": "numberValueNode", "number": 3 }
+                    }
+                ],
+                "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "discriminator", "offset": 0 }]
+            }
+        ],
+        "definedTypes": [
+            {
+                "kind": "definedTypeNode",
+                "name": "command",
+                "docs": ["A data enum with empty, struct and tuple variants."],
+                "type": {
+                    "kind": "enumTypeNode",
+                    "size": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+                    "variants": [
+                        { "kind": "enumEmptyVariantTypeNode", "name": "ping" },
+                        {
+                            "kind": "enumStructVariantTypeNode",
+                            "name": "move",
+                            "struct": {
+                                "kind": "structTypeNode",
+                                "fields": [
+                                    {
+                                        "kind": "structFieldTypeNode",
+                                        "name": "x",
+                                        "docs": [],
+                                        "type": { "kind": "numberTypeNode", "format": "i32", "endian": "le" }
+                                    },
+                                    {
+                                        "kind": "structFieldTypeNode",
+                                        "name": "y",
+                                        "docs": [],
+                                        "type": { "kind": "numberTypeNode", "format": "i32", "endian": "le" }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "kind": "enumTupleVariantTypeNode",
+                            "name": "write",
+                            "tuple": {
+                                "kind": "tupleTypeNode",
+                                "items": [
+                                    {
+                                        "kind": "sizePrefixTypeNode",
+                                        "prefix": { "kind": "numberTypeNode", "format": "u32", "endian": "le" },
+                                        "type": { "kind": "stringTypeNode", "encoding": "utf8" }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        ],
+        "errors": [
+            {
+                "kind": "errorNode",
+                "name": "badThing",
+                "code": 6000,
+                "message": "Bad thing happened.",
+                "docs": []
+            }
+        ]
+    },
+    "additionalPrograms": []
+}
